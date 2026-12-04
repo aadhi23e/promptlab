@@ -1,0 +1,39 @@
+from functools import lru_cache
+
+from pydantic import AnyHttpUrl, Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Application configuration loaded from environment variables."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="PROMPTLAB_",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    provider_base_url: AnyHttpUrl = "https://api.openai.com/v1"
+
+    provider_api_key: SecretStr | None = None
+
+    provider_model: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+    )
+
+    provider_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=300,
+    )
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return a cached application settings instance."""
+
+    return Settings()
