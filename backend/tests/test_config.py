@@ -11,7 +11,7 @@ def test_default_settings(monkeypatch) -> None:
 
     settings = Settings(_env_file=None)
 
-    assert str(settings.provider_base_url).rstrip("/") == "https://api.openai.com/v1"  
+    assert str(settings.provider_base_url).rstrip("/") == "https://api.openai.com/v1"
     assert settings.provider_api_key is None
     assert settings.provider_model is None
     assert settings.provider_timeout_seconds == 30.0
