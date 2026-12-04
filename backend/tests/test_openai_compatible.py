@@ -67,9 +67,7 @@ async def test_successful_completion(
             },
         )
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler)
-    ) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = OpenAICompatibleProvider(settings, client)
 
         result = await provider.complete(request_data)
@@ -89,9 +87,7 @@ async def test_authentication_error(
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(401)
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler)
-    ) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = OpenAICompatibleProvider(settings, client)
 
         with pytest.raises(ProviderAuthenticationError):
@@ -106,9 +102,7 @@ async def test_timeout_error(
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("Simulated timeout")
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler)
-    ) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = OpenAICompatibleProvider(settings, client)
 
         with pytest.raises(ProviderTimeoutError):
@@ -126,11 +120,7 @@ async def test_missing_model_is_rejected(
         provider_model=None,
     )
 
-    request = ChatCompletionRequest(
-        messages=[
-            {"role": "user", "content": "Hello"}
-        ]
-    )
+    request = ChatCompletionRequest(messages=[{"role": "user", "content": "Hello"}])
 
     async with httpx.AsyncClient() as client:
         provider = OpenAICompatibleProvider(

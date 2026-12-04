@@ -1,9 +1,12 @@
+import json
+from collections.abc import AsyncIterator
 from time import perf_counter
 from uuid import uuid4
 
 import httpx
 
 from promptlab_api.core.config import Settings
+from promptlab_api.providers.base import ProviderStreamEvent
 from promptlab_api.providers.errors import (
     ProviderAuthenticationError,
     ProviderConnectionError,
@@ -30,10 +33,7 @@ class OpenAICompatibleProvider:
         self.settings = settings
         self.client = client
 
-    async def complete(
-        self,
-        request: ChatCompletionRequest,
-    ) -> ChatCompletionResponse:
+    def _get_model(self, request: ChatCompletionRequest) -> str:
         model = request.model or self.settings.provider_model
 
         if not model:
@@ -42,9 +42,9 @@ class OpenAICompatibleProvider:
                 "or configure PROMPTLAB_PROVIDER_MODEL."
             )
 
-        base_url = str(self.settings.provider_base_url).rstrip("/")
-        endpoint = f"{base_url}/chat/completions"
+        return model
 
+    def _get_headers(self) -> dict[str, str]:
         headers = {
             "Content-Type": "application/json",
         }
@@ -52,27 +52,76 @@ class OpenAICompatibleProvider:
         api_key = self.settings.provider_api_key
 
         if api_key is not None:
-            headers["Authorization"] = (
-                f"Bearer {api_key.get_secret_value()}"
-            )
+            headers["Authorization"] = f"Bearer {api_key.get_secret_value()}"
 
-        payload = {
+        return headers
+
+    def _get_payload(
+        self,
+        request: ChatCompletionRequest,
+        model: str,
+        *,
+        stream: bool,
+    ) -> dict:
+        return {
             "model": model,
-            "messages": [
-                message.model_dump()
-                for message in request.messages
-            ],
+            "messages": [message.model_dump() for message in request.messages],
             "temperature": request.temperature,
             "max_tokens": request.max_tokens,
-            "stream": False,
+            "stream": stream,
         }
+
+    def _get_endpoint(self) -> str:
+        base_url = str(self.settings.provider_base_url).rstrip("/")
+        return f"{base_url}/chat/completions"
+
+    @staticmethod
+    def _raise_provider_error(exc: httpx.HTTPStatusError) -> None:
+        status_code = exc.response.status_code
+
+        if status_code in (401, 403):
+            raise ProviderAuthenticationError(
+                "The provider rejected the API credentials."
+            ) from exc
+
+        if status_code == 429:
+            raise ProviderRateLimitError(
+                "The provider rate limit was exceeded."
+            ) from exc
+
+        raise ProviderError(f"The provider returned HTTP {status_code}.") from exc
+
+    @staticmethod
+    def _parse_usage(data: dict) -> UsageMetadata | None:
+        raw_usage = data.get("usage")
+
+        if not isinstance(raw_usage, dict):
+            return None
+
+        return UsageMetadata(
+            prompt_tokens=raw_usage.get("prompt_tokens"),
+            completion_tokens=raw_usage.get("completion_tokens"),
+            total_tokens=raw_usage.get("total_tokens"),
+        )
+
+    async def complete(
+        self,
+        request: ChatCompletionRequest,
+    ) -> ChatCompletionResponse:
+        model = self._get_model(request)
+
+        payload = self._get_payload(
+            request,
+            model,
+            stream=False,
+        )
 
         start_time = perf_counter()
 
         try:
             response = await self.client.post(
-                endpoint,
-                headers=headers,
+                self._get_endpoint(),
+                headers=self._get_headers(),
                 json=payload,
                 timeout=self.settings.provider_timeout_seconds,
             )
@@ -80,62 +129,31 @@ class OpenAICompatibleProvider:
             response.raise_for_status()
 
         except httpx.TimeoutException as exc:
-            raise ProviderTimeoutError(
-                "The provider request timed out."
-            ) from exc
+            raise ProviderTimeoutError("The provider request timed out.") from exc
 
         except httpx.HTTPStatusError as exc:
-            status_code = exc.response.status_code
-
-            if status_code in (401, 403):
-                raise ProviderAuthenticationError(
-                    "The provider rejected the API credentials."
-                ) from exc
-
-            if status_code == 429:
-                raise ProviderRateLimitError(
-                    "The provider rate limit was exceeded."
-                ) from exc
-
-            raise ProviderError(
-                f"The provider returned HTTP {status_code}."
-            ) from exc
+            self._raise_provider_error(exc)
 
         except httpx.RequestError as exc:
-            raise ProviderConnectionError(
-                "Could not connect to the provider."
-            ) from exc
+            raise ProviderConnectionError("Could not connect to the provider.") from exc
 
         latency_ms = (perf_counter() - start_time) * 1000
 
         try:
             data = response.json()
-
             choice = data["choices"][0]
             message = choice["message"]
-
             content = message["content"]
 
             if not isinstance(content, str):
                 raise ValueError("Unexpected message content.")
-
-            raw_usage = data.get("usage")
-
-            usage = None
-
-            if isinstance(raw_usage, dict):
-                usage = UsageMetadata(
-                    prompt_tokens=raw_usage.get("prompt_tokens"),
-                    completion_tokens=raw_usage.get("completion_tokens"),
-                    total_tokens=raw_usage.get("total_tokens"),
-                )
 
             return ChatCompletionResponse(
                 id=data.get("id") or f"response-{uuid4().hex}",
                 model=data.get("model") or model,
                 content=content,
                 finish_reason=choice.get("finish_reason"),
-                usage=usage,
+                usage=self._parse_usage(data),
                 latency_ms=latency_ms,
             )
 
@@ -143,3 +161,86 @@ class OpenAICompatibleProvider:
             raise ProviderResponseError(
                 "The provider returned an invalid response format."
             ) from exc
+
+    async def stream(
+        self,
+        request: ChatCompletionRequest,
+    ) -> AsyncIterator[ProviderStreamEvent]:
+        model = self._get_model(request)
+
+        payload = self._get_payload(
+            request,
+            model,
+            stream=True,
+        )
+
+        try:
+            async with self.client.stream(
+                "POST",
+                self._get_endpoint(),
+                headers=self._get_headers(),
+                json=payload,
+                timeout=self.settings.provider_timeout_seconds,
+            ) as response:
+                response.raise_for_status()
+
+                async for line in response.aiter_lines():
+                    if not line or line.startswith(":"):
+                        continue
+
+                    if not line.startswith("data:"):
+                        continue
+
+                    data = line[5:].strip()
+
+                    if data == "[DONE]":
+                        break
+
+                    try:
+                        chunk = json.loads(data)
+
+                        choices = chunk.get("choices", [])
+
+                        usage = self._parse_usage(chunk)
+
+                        if not choices:
+                            if usage is not None:
+                                yield ProviderStreamEvent(
+                                    usage=usage,
+                                )
+                            continue
+
+                        choice = choices[0]
+                        delta = choice.get("delta", {})
+                        content = delta.get("content") or ""
+
+                        if not isinstance(content, str):
+                            raise ValueError("Unexpected streamed content.")
+
+                        yield ProviderStreamEvent(
+                            delta=content,
+                            finish_reason=choice.get("finish_reason"),
+                            usage=usage,
+                        )
+
+                    except (
+                        json.JSONDecodeError,
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        IndexError,
+                    ) as exc:
+                        raise ProviderResponseError(
+                            "The provider returned an invalid stream event."
+                        ) from exc
+
+        except httpx.TimeoutException as exc:
+            raise ProviderTimeoutError(
+                "The provider streaming request timed out."
+            ) from exc
+
+        except httpx.HTTPStatusError as exc:
+            self._raise_provider_error(exc)
+
+        except httpx.RequestError as exc:
+            raise ProviderConnectionError("Could not connect to the provider.") from exc

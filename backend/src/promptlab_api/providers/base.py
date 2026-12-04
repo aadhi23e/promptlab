@@ -24,8 +24,7 @@ class ChatProvider(Protocol):
     async def complete(
         self,
         request: ChatCompletionRequest,
-    ) -> ChatCompletionResponse:
-        ...
+    ) -> ChatCompletionResponse: ...
 
 
 class StreamingChatProvider(ChatProvider, Protocol):
@@ -34,5 +33,4 @@ class StreamingChatProvider(ChatProvider, Protocol):
     def stream(
         self,
         request: ChatCompletionRequest,
-    ) -> AsyncIterator[ProviderStreamEvent]:
-        ...
+    ) -> AsyncIterator[ProviderStreamEvent]: ...
