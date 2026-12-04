@@ -1,0 +1,29 @@
+[project]
+name = "promptlab-api"
+version = "0.1.0"
+description = "A lightweight LLM experimentation workbench for testing prompts, exploring generation parameters, and inspecting real-time streaming responses through a unified API."
+readme = "README.md"
+authors = [
+    { name = "aadhi23e", email = "aadhi23e@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.165.0",
+    "httpx>=0.28.1",
+    "pydantic-settings>=2.16.3",
+    "uvicorn[standard]>=0.54.0",
+]
+
+[project.scripts]
+promptlab-api = "promptlab_api:main"
+
+[build-system]
+requires = ["uv_build>=0.12.13,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.6",
+]
