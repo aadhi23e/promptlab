@@ -19,6 +19,7 @@ class ChatMessage(BaseModel):
 
         return value
 
+
 class ChatCompletionRequest(BaseModel):
     """Request payload for generating an LLM completion."""
 

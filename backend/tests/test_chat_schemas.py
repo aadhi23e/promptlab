@@ -1,4 +1,4 @@
-#uv run pytest tests/test_chat_schemas.py -v
+# uv run pytest tests/test_chat_schemas.py -v
 import pytest
 from pydantic import ValidationError
 
@@ -55,9 +55,7 @@ def test_request_defaults() -> None:
 def test_temperature_out_of_range() -> None:
     with pytest.raises(ValidationError):
         ChatCompletionRequest(
-            messages=[
-                ChatMessage(role="user", content="Hello")
-            ],
+            messages=[ChatMessage(role="user", content="Hello")],
             temperature=3.0,
         )
 
@@ -71,9 +69,7 @@ def test_unknown_request_field_is_rejected() -> None:
     with pytest.raises(ValidationError):
         ChatCompletionRequest.model_validate(
             {
-                "messages": [
-                    {"role": "user", "content": "Hello"}
-                ],
+                "messages": [{"role": "user", "content": "Hello"}],
                 "unexpected_setting": True,
             }
         )
