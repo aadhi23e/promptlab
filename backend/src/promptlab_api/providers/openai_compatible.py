@@ -63,13 +63,16 @@ class OpenAICompatibleProvider:
         *,
         stream: bool,
     ) -> dict:
-        return {
+        payload = {
             "model": model,
             "messages": [message.model_dump() for message in request.messages],
             "temperature": request.temperature,
-            "max_tokens": request.max_tokens,
             "stream": stream,
         }
+
+        payload[self.settings.provider_max_tokens_parameter] = request.max_tokens
+
+        return payload
 
     def _get_endpoint(self) -> str:
         base_url = str(self.settings.provider_base_url).rstrip("/")

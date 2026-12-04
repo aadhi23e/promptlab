@@ -57,3 +57,18 @@ def test_env_file_is_loaded(tmp_path) -> None:
 
     assert settings.provider_model == "env-file-model"
     assert settings.provider_timeout_seconds == 45.0
+
+
+def test_default_max_tokens_parameter() -> None:
+    settings = Settings(_env_file=None)
+
+    assert settings.provider_max_tokens_parameter == "max_tokens"
+
+
+def test_custom_max_tokens_parameter() -> None:
+    settings = Settings(
+        _env_file=None,
+        provider_max_tokens_parameter="max_completion_tokens",
+    )
+
+    assert settings.provider_max_tokens_parameter == "max_completion_tokens"

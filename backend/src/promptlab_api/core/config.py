@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import AnyHttpUrl, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -30,6 +31,10 @@ class Settings(BaseSettings):
         gt=0,
         le=300,
     )
+    provider_max_tokens_parameter: Literal[
+        "max_tokens",
+        "max_completion_tokens",
+    ] = "max_tokens"
 
 
 @lru_cache
