@@ -19,18 +19,20 @@ class ProviderStreamEvent(BaseModel):
 
 
 class ChatProvider(Protocol):
-    """Common interface implemented by all chat providers."""
+    """Common interface for non-streaming chat providers."""
 
     async def complete(
         self,
         request: ChatCompletionRequest,
     ) -> ChatCompletionResponse:
-        """Generate a complete, non-streaming response."""
         ...
+
+
+class StreamingChatProvider(ChatProvider, Protocol):
+    """Additional interface for providers supporting streaming."""
 
     def stream(
         self,
         request: ChatCompletionRequest,
     ) -> AsyncIterator[ProviderStreamEvent]:
-        """Stream normalized generation events."""
         ...
