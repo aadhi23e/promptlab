@@ -1,11 +1,22 @@
+import pytest
 from fastapi.testclient import TestClient
 
+from promptlab_api.api.dependencies import get_chat_provider
 from promptlab_api.main import app
+from promptlab_api.providers.mock import MockChatProvider
 
-client = TestClient(app)
+
+@pytest.fixture
+def client():
+    app.dependency_overrides[get_chat_provider] = MockChatProvider
+
+    with TestClient(app) as test_client:
+        yield test_client
+
+    app.dependency_overrides.clear()
 
 
-def test_create_chat_completion() -> None:
+def test_create_chat_completion(client: TestClient) -> None:
     response = client.post(
         "/api/v1/chat/completions",
         json={
@@ -31,7 +42,7 @@ def test_create_chat_completion() -> None:
     assert data["latency_ms"] >= 0
 
 
-def test_invalid_temperature_is_rejected() -> None:
+def test_invalid_temperature_is_rejected(client: TestClient) -> None:
     response = client.post(
         "/api/v1/chat/completions",
         json={
@@ -48,7 +59,7 @@ def test_invalid_temperature_is_rejected() -> None:
     assert response.status_code == 422
 
 
-def test_empty_messages_are_rejected() -> None:
+def test_empty_messages_are_rejected(client: TestClient) -> None:
     response = client.post(
         "/api/v1/chat/completions",
         json={
@@ -59,7 +70,7 @@ def test_empty_messages_are_rejected() -> None:
     assert response.status_code == 422
 
 
-def test_unknown_field_is_rejected() -> None:
+def test_unknown_field_is_rejected(client: TestClient) -> None:
     response = client.post(
         "/api/v1/chat/completions",
         json={

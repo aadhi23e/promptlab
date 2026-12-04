@@ -1,5 +1,6 @@
 import httpx
 import pytest
+import json
 
 from promptlab_api.core.config import Settings
 from promptlab_api.providers.errors import (
@@ -46,8 +47,8 @@ async def test_streaming_response(
 
         assert request.headers["Authorization"] == "Bearer test-secret"
 
-        body = request.read().decode()
-        assert '"stream": true' in body
+        payload = json.loads(request.content)
+        assert payload["stream"] is True
 
         return httpx.Response(
             200,
