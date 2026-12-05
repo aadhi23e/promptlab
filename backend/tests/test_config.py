@@ -8,6 +8,7 @@ from promptlab_api.core.config import BACKEND_ROOT
 def test_backend_root_points_to_backend_directory() -> None:
     assert (BACKEND_ROOT / "pyproject.toml").exists()
 
+
 def test_default_settings(monkeypatch) -> None:
     monkeypatch.delenv("PROMPTLAB_PROVIDER_BASE_URL", raising=False)
     monkeypatch.delenv("PROMPTLAB_PROVIDER_API_KEY", raising=False)

@@ -45,6 +45,16 @@ class ChatCompletionRequest(BaseModel):
         le=16_384,
     )
 
+    reasoning_effort: (
+        Literal[
+            "minimal",
+            "low",
+            "medium",
+            "high",
+        ]
+        | None
+    ) = None
+
     stream: bool = False
 
     @field_validator("model")

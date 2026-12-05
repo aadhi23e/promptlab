@@ -69,7 +69,10 @@ class OpenAICompatibleProvider:
             "temperature": request.temperature,
             "stream": stream,
         }
+        if request.reasoning_effort is not None:
+            payload["reasoning_effort"] = request.reasoning_effort
 
+        payload[self.settings.provider_max_tokens_parameter] = request.max_tokens
         payload[self.settings.provider_max_tokens_parameter] = request.max_tokens
 
         return payload
@@ -77,7 +80,6 @@ class OpenAICompatibleProvider:
     def _get_endpoint(self) -> str:
         base_url = str(self.settings.provider_base_url).rstrip("/")
         return f"{base_url}/chat/completions"
-
 
     @staticmethod
     def _raise_provider_error(exc: httpx.HTTPStatusError) -> None:
@@ -94,10 +96,7 @@ class OpenAICompatibleProvider:
         else:
             error_message = error_body
 
-        detail = (
-            f"The provider returned HTTP {status_code}: "
-            f"{error_message}"
-        )
+        detail = f"The provider returned HTTP {status_code}: {error_message}"
 
         if status_code in (401, 403):
             raise ProviderAuthenticationError(detail) from exc

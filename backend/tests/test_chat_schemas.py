@@ -102,3 +102,42 @@ def test_completion_response() -> None:
     assert response.content == "Hello!"
     assert response.usage is not None
     assert response.usage.total_tokens == 15
+
+
+import pytest
+
+from promptlab_api.schemas.chat import ChatCompletionRequest
+
+
+@pytest.mark.parametrize(
+    "effort",
+    ["minimal", "low", "medium", "high"],
+)
+def test_chat_request_accepts_reasoning_effort(
+    effort: str,
+) -> None:
+    request = ChatCompletionRequest(
+        model="gemini-3.5-flash",
+        messages=[
+            {
+                "role": "user",
+                "content": "Explain APIs.",
+            }
+        ],
+        reasoning_effort=effort,
+    )
+
+    assert request.reasoning_effort == effort
+
+
+def test_reasoning_effort_defaults_to_none() -> None:
+    request = ChatCompletionRequest(
+        messages=[
+            {
+                "role": "user",
+                "content": "Hello",
+            }
+        ],
+    )
+
+    assert request.reasoning_effort is None
