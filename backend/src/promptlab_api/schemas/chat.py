@@ -25,7 +25,17 @@ class ChatCompletionRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    model: str | None = Field(default=None, min_length=1, max_length=200)
+    connection_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+    )
+
+    model: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+    )
 
     messages: list[ChatMessage] = Field(
         min_length=1,
@@ -57,11 +67,14 @@ class ChatCompletionRequest(BaseModel):
 
     stream: bool = False
 
-    @field_validator("model")
+    @field_validator("model", "connection_id")
     @classmethod
-    def validate_model(cls, value: str | None) -> str | None:
+    def validate_optional_names(
+        cls,
+        value: str | None,
+    ) -> str | None:
         if value is not None and not value.strip():
-            raise ValueError("Model name cannot contain only whitespace.")
+            raise ValueError("Value cannot contain only whitespace.")
 
         return value
 

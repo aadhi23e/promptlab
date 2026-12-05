@@ -5,8 +5,8 @@ from uuid import uuid4
 
 import httpx
 
-from promptlab_api.core.config import Settings
 from promptlab_api.providers.base import ProviderStreamEvent
+from promptlab_api.providers.connection import ProviderConnection
 from promptlab_api.providers.errors import (
     ProviderAuthenticationError,
     ProviderConnectionError,
@@ -27,19 +27,19 @@ class OpenAICompatibleProvider:
 
     def __init__(
         self,
-        settings: Settings,
+        connection: ProviderConnection,
         client: httpx.AsyncClient,
     ) -> None:
-        self.settings = settings
+        self.connection = connection
         self.client = client
 
     def _get_model(self, request: ChatCompletionRequest) -> str:
-        model = request.model or self.settings.provider_model
+        model = request.model or self.connection.default_model
 
         if not model:
             raise ProviderError(
                 "No model configured. Supply a model in the request "
-                "or configure PROMPTLAB_PROVIDER_MODEL."
+                "or configure a default model for this connection."
             )
 
         return model
@@ -49,12 +49,19 @@ class OpenAICompatibleProvider:
             "Content-Type": "application/json",
         }
 
-        api_key = self.settings.provider_api_key
+        api_key = self.connection.api_key
 
         if api_key is not None:
-            headers["Authorization"] = f"Bearer {api_key.get_secret_value()}"
+            secret = api_key.get_secret_value().strip()
+
+            if secret:
+                headers["Authorization"] = f"Bearer {secret}"
 
         return headers
+
+    def _get_endpoint(self) -> str:
+        base_url = str(self.connection.base_url).rstrip("/")
+        return f"{base_url}/chat/completions"
 
     def _get_payload(
         self,
@@ -69,23 +76,18 @@ class OpenAICompatibleProvider:
             "temperature": request.temperature,
             "stream": stream,
         }
+
+        payload[self.connection.max_tokens_parameter] = request.max_tokens
+
         if request.reasoning_effort is not None:
             payload["reasoning_effort"] = request.reasoning_effort
 
-        payload[self.settings.provider_max_tokens_parameter] = request.max_tokens
-        payload[self.settings.provider_max_tokens_parameter] = request.max_tokens
-
         return payload
-
-    def _get_endpoint(self) -> str:
-        base_url = str(self.settings.provider_base_url).rstrip("/")
-        return f"{base_url}/chat/completions"
 
     @staticmethod
     def _raise_provider_error(exc: httpx.HTTPStatusError) -> None:
         status_code = exc.response.status_code
 
-        # Preserve the provider's explanation for debugging.
         try:
             error_body = exc.response.json()
         except ValueError:
@@ -138,7 +140,7 @@ class OpenAICompatibleProvider:
                 self._get_endpoint(),
                 headers=self._get_headers(),
                 json=payload,
-                timeout=self.settings.provider_timeout_seconds,
+                timeout=self.connection.timeout_seconds,
             )
 
             response.raise_for_status()
@@ -195,7 +197,7 @@ class OpenAICompatibleProvider:
                 self._get_endpoint(),
                 headers=self._get_headers(),
                 json=payload,
-                timeout=self.settings.provider_timeout_seconds,
+                timeout=self.connection.timeout_seconds,
             ) as response:
                 response.raise_for_status()
 
@@ -213,16 +215,12 @@ class OpenAICompatibleProvider:
 
                     try:
                         chunk = json.loads(data)
-
                         choices = chunk.get("choices", [])
-
                         usage = self._parse_usage(chunk)
 
                         if not choices:
                             if usage is not None:
-                                yield ProviderStreamEvent(
-                                    usage=usage,
-                                )
+                                yield ProviderStreamEvent(usage=usage)
                             continue
 
                         choice = choices[0]

@@ -20,3 +20,7 @@ class ProviderTimeoutError(ProviderError):
 
 class ProviderResponseError(ProviderError):
     """The provider returned an invalid or unexpected response."""
+
+
+class ProviderNotFoundError(ProviderError):
+    """The requested provider connection does not exist."""

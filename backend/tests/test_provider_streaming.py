@@ -1,8 +1,9 @@
-import httpx
-import pytest
 import json
 
-from promptlab_api.core.config import Settings
+import httpx
+import pytest
+
+from promptlab_api.providers.connection import ProviderConnection
 from promptlab_api.providers.errors import (
     ProviderAuthenticationError,
     ProviderResponseError,
@@ -14,13 +15,15 @@ from promptlab_api.schemas.chat import ChatCompletionRequest
 
 
 @pytest.fixture
-def settings() -> Settings:
-    return Settings(
-        _env_file=None,
-        provider_base_url="https://example.com/v1",
-        provider_api_key="test-secret",
-        provider_model="test-model",
-        provider_timeout_seconds=30,
+def connection() -> ProviderConnection:
+    return ProviderConnection(
+        id="test-provider",
+        name="Test provider",
+        base_url="https://example.com/v1",
+        api_key="test-secret",
+        default_model="test-model",
+        timeout_seconds=30,
+        max_tokens_parameter="max_tokens",
     )
 
 
@@ -39,12 +42,11 @@ def request_data() -> ChatCompletionRequest:
 
 @pytest.mark.asyncio
 async def test_streaming_response(
-    settings: Settings,
+    connection: ProviderConnection,
     request_data: ChatCompletionRequest,
 ) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/chat/completions"
-
         assert request.headers["Authorization"] == "Bearer test-secret"
 
         payload = json.loads(request.content)
@@ -62,7 +64,7 @@ async def test_streaming_response(
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        provider = OpenAICompatibleProvider(settings, client)
+        provider = OpenAICompatibleProvider(connection, client)
 
         events = [event async for event in provider.stream(request_data)]
 
@@ -74,14 +76,14 @@ async def test_streaming_response(
 
 @pytest.mark.asyncio
 async def test_streaming_authentication_error(
-    settings: Settings,
+    connection: ProviderConnection,
     request_data: ChatCompletionRequest,
 ) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(401)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        provider = OpenAICompatibleProvider(settings, client)
+        provider = OpenAICompatibleProvider(connection, client)
 
         with pytest.raises(ProviderAuthenticationError):
             _ = [event async for event in provider.stream(request_data)]
@@ -89,17 +91,18 @@ async def test_streaming_authentication_error(
 
 @pytest.mark.asyncio
 async def test_invalid_stream_event(
-    settings: Settings,
+    connection: ProviderConnection,
     request_data: ChatCompletionRequest,
 ) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
+            headers={"content-type": "text/event-stream"},
             text="data: {invalid-json}\n\n",
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        provider = OpenAICompatibleProvider(settings, client)
+        provider = OpenAICompatibleProvider(connection, client)
 
         with pytest.raises(ProviderResponseError):
             _ = [event async for event in provider.stream(request_data)]

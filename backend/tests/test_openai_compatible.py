@@ -1,15 +1,29 @@
 import httpx
 import pytest
 
-from promptlab_api.core.config import Settings
+from promptlab_api.providers.connection import ProviderConnection
 from promptlab_api.providers.errors import (
     ProviderAuthenticationError,
+    ProviderError,
     ProviderTimeoutError,
 )
 from promptlab_api.providers.openai_compatible import (
     OpenAICompatibleProvider,
 )
 from promptlab_api.schemas.chat import ChatCompletionRequest
+
+
+@pytest.fixture
+def connection() -> ProviderConnection:
+    return ProviderConnection(
+        id="test-provider",
+        name="Test provider",
+        base_url="https://example.com/v1",
+        api_key="test-secret",
+        default_model="test-model",
+        timeout_seconds=30,
+        max_tokens_parameter="max_tokens",
+    )
 
 
 @pytest.fixture
@@ -25,20 +39,9 @@ def request_data() -> ChatCompletionRequest:
     )
 
 
-@pytest.fixture
-def settings() -> Settings:
-    return Settings(
-        _env_file=None,
-        provider_base_url="https://example.com/v1",
-        provider_api_key="test-secret",
-        provider_model="test-model",
-        provider_timeout_seconds=30,
-    )
-
-
 @pytest.mark.asyncio
 async def test_successful_completion(
-    settings: Settings,
+    connection: ProviderConnection,
     request_data: ChatCompletionRequest,
 ) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
@@ -68,7 +71,7 @@ async def test_successful_completion(
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        provider = OpenAICompatibleProvider(settings, client)
+        provider = OpenAICompatibleProvider(connection, client)
 
         result = await provider.complete(request_data)
 
@@ -81,14 +84,14 @@ async def test_successful_completion(
 
 @pytest.mark.asyncio
 async def test_authentication_error(
-    settings: Settings,
+    connection: ProviderConnection,
     request_data: ChatCompletionRequest,
 ) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(401)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        provider = OpenAICompatibleProvider(settings, client)
+        provider = OpenAICompatibleProvider(connection, client)
 
         with pytest.raises(ProviderAuthenticationError):
             await provider.complete(request_data)
@@ -96,14 +99,14 @@ async def test_authentication_error(
 
 @pytest.mark.asyncio
 async def test_timeout_error(
-    settings: Settings,
+    connection: ProviderConnection,
     request_data: ChatCompletionRequest,
 ) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("Simulated timeout")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        provider = OpenAICompatibleProvider(settings, client)
+        provider = OpenAICompatibleProvider(connection, client)
 
         with pytest.raises(ProviderTimeoutError):
             await provider.complete(request_data)
@@ -111,24 +114,74 @@ async def test_timeout_error(
 
 @pytest.mark.asyncio
 async def test_missing_model_is_rejected(
-    settings: Settings,
+    connection: ProviderConnection,
 ) -> None:
-    settings_without_model = Settings(
-        _env_file=None,
-        provider_base_url="https://example.com/v1",
-        provider_api_key="test-secret",
-        provider_model=None,
-    )
+    connection_without_model = connection.model_copy(update={"default_model": None})
 
-    request = ChatCompletionRequest(messages=[{"role": "user", "content": "Hello"}])
+    request = ChatCompletionRequest(
+        messages=[
+            {
+                "role": "user",
+                "content": "Hello",
+            }
+        ]
+    )
 
     async with httpx.AsyncClient() as client:
         provider = OpenAICompatibleProvider(
-            settings_without_model,
+            connection_without_model,
             client,
         )
 
-        from promptlab_api.providers.errors import ProviderError
-
-        with pytest.raises(ProviderError, match="No model configured"):
+        with pytest.raises(
+            ProviderError,
+            match="No model configured",
+        ):
             await provider.complete(request)
+
+
+def test_provider_payload_includes_reasoning_effort(
+    connection: ProviderConnection,
+) -> None:
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "Explain APIs."}],
+        max_tokens=500,
+        reasoning_effort="minimal",
+    )
+
+    provider = OpenAICompatibleProvider(
+        connection,
+        httpx.AsyncClient(),
+    )
+
+    payload = provider._get_payload(
+        request,
+        "test-model",
+        stream=False,
+    )
+
+    assert payload["reasoning_effort"] == "minimal"
+    assert payload["max_tokens"] == 500
+
+
+def test_provider_payload_omits_reasoning_effort_by_default(
+    connection: ProviderConnection,
+) -> None:
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "Hello"}],
+    )
+
+    provider = OpenAICompatibleProvider(
+        connection,
+        httpx.AsyncClient(),
+    )
+
+    payload = provider._get_payload(
+        request,
+        "test-model",
+        stream=False,
+    )
+
+    assert "reasoning_effort" not in payload
