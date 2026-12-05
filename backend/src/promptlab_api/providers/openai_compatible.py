@@ -78,21 +78,34 @@ class OpenAICompatibleProvider:
         base_url = str(self.settings.provider_base_url).rstrip("/")
         return f"{base_url}/chat/completions"
 
+
     @staticmethod
     def _raise_provider_error(exc: httpx.HTTPStatusError) -> None:
         status_code = exc.response.status_code
 
+        # Preserve the provider's explanation for debugging.
+        try:
+            error_body = exc.response.json()
+        except ValueError:
+            error_body = exc.response.text[:1000]
+
+        if isinstance(error_body, dict):
+            error_message = error_body.get("error", error_body)
+        else:
+            error_message = error_body
+
+        detail = (
+            f"The provider returned HTTP {status_code}: "
+            f"{error_message}"
+        )
+
         if status_code in (401, 403):
-            raise ProviderAuthenticationError(
-                "The provider rejected the API credentials."
-            ) from exc
+            raise ProviderAuthenticationError(detail) from exc
 
         if status_code == 429:
-            raise ProviderRateLimitError(
-                "The provider rate limit was exceeded."
-            ) from exc
+            raise ProviderRateLimitError(detail) from exc
 
-        raise ProviderError(f"The provider returned HTTP {status_code}.") from exc
+        raise ProviderError(detail) from exc
 
     @staticmethod
     def _parse_usage(data: dict) -> UsageMetadata | None:
