@@ -78,7 +78,8 @@ class OpenAICompatibleProvider:
         }
 
         payload[self.connection.max_tokens_parameter] = request.max_tokens
-
+        if request.top_p is not None:
+            payload["top_p"] = request.top_p
         if request.reasoning_effort is not None:
             payload["reasoning_effort"] = request.reasoning_effort
 
@@ -199,7 +200,9 @@ class OpenAICompatibleProvider:
                 json=payload,
                 timeout=self.connection.timeout_seconds,
             ) as response:
-                response.raise_for_status()
+                if response.is_error:
+                    await response.aread()
+                    response.raise_for_status()
 
                 async for line in response.aiter_lines():
                     if not line or line.startswith(":"):

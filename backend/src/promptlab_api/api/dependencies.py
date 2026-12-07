@@ -1,68 +1,55 @@
-from typing import Annotated
-
 import httpx
-from fastapi import Depends, Request
+from fastapi import HTTPException, Request, status
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from promptlab_api.core.config import Settings, get_settings
-from promptlab_api.providers.base import ChatProvider
+from promptlab_api.database.models import ProviderConnectionModel
 from promptlab_api.providers.connection import ProviderConnection
 from promptlab_api.providers.openai_compatible import (
     OpenAICompatibleProvider,
 )
-from promptlab_api.providers.registry import ProviderRegistry
+from promptlab_api.security.credentials import get_api_key
 
 
 def get_http_client(request: Request) -> httpx.AsyncClient:
-    """Get the application-scoped HTTPX client."""
-
     return request.app.state.http_client
 
 
-def get_provider_registry(
-    request: Request,
-    settings: Annotated[Settings, Depends(get_settings)],
-    client: Annotated[httpx.AsyncClient, Depends(get_http_client)],
-) -> ProviderRegistry:
-    """Get the application-scoped provider registry."""
-
-    registry = getattr(request.app.state, "provider_registry", None)
-
-    if registry is not None:
-        return registry
-
-    # Temporary bootstrap connection.
-    # The connection manager will replace this in a future milestone.
-    connection = ProviderConnection(
-        id="default",
-        name="Default provider",
-        adapter="openai-compatible",
-        base_url=settings.provider_base_url,
-        api_key=settings.provider_api_key,
-        default_model=settings.provider_model,
-        timeout_seconds=settings.provider_timeout_seconds,
-        max_tokens_parameter=settings.provider_max_tokens_parameter,
+async def get_chat_provider(
+    connection_id: str,
+    session: AsyncSession,
+    client: httpx.AsyncClient,
+) -> OpenAICompatibleProvider:
+    connection = await session.get(
+        ProviderConnectionModel,
+        connection_id,
     )
 
-    registry = ProviderRegistry(default_connection_id="default")
+    if connection is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Selected provider connection was not found.",
+        )
 
-    provider = OpenAICompatibleProvider(
-        connection=connection,
+    api_key = None
+
+    if connection.credential_ref:
+        secret = get_api_key(connection.credential_ref)
+
+        if secret:
+            api_key = secret
+
+    provider_connection = ProviderConnection(
+        id=connection.id,
+        name=connection.name,
+        adapter=connection.adapter,
+        base_url=connection.base_url,
+        api_key=api_key,
+        default_model=connection.default_model,
+        timeout_seconds=connection.timeout_seconds,
+        max_tokens_parameter=connection.max_tokens_parameter,
+    )
+
+    return OpenAICompatibleProvider(
+        connection=provider_connection,
         client=client,
     )
-
-    registry.register(connection.id, provider)
-
-    request.app.state.provider_registry = registry
-
-    return registry
-
-
-def get_chat_provider(
-    registry: Annotated[
-        ProviderRegistry,
-        Depends(get_provider_registry),
-    ],
-) -> ChatProvider:
-    """Get the default chat provider."""
-
-    return registry.get_default()
