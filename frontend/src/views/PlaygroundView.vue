@@ -1,12 +1,11 @@
-
 <script setup lang="ts">
 import {
   computed,
   nextTick,
   onMounted,
   onUnmounted,
+  reactive,
   ref,
-  watch,
 } from 'vue'
 
 import {
@@ -45,6 +44,19 @@ import type {
 
 
 // --------------------------------------------------
+// Types
+// --------------------------------------------------
+
+type LiveGeneration = {
+  controller: AbortController
+  userMessage: ConversationMessage
+  assistantMessage: ConversationMessage
+  status: 'generating' | 'stopped' | 'error'
+  startedAt: number
+}
+
+
+// --------------------------------------------------
 // State
 // --------------------------------------------------
 
@@ -62,11 +74,13 @@ const prompt = ref('')
 
 const temperature = ref(0.7)
 const maxTokens = ref(1000)
+const topP = ref<number | null>(1)
+const topK = ref<number | null>(null)
+const reasoningEffort = ref('')
 
 const isLoadingProviders = ref(false)
 const isLoadingConversations = ref(false)
 const isLoadingMessages = ref(false)
-const isSending = ref(false)
 
 const errorMessage = ref('')
 const isRenaming = ref(false)
@@ -74,7 +88,102 @@ const renameValue = ref('')
 
 const messagesContainer = ref<HTMLElement | null>(null)
 
-let activeController: AbortController | null = null
+// Each conversation owns its own generation list.
+// Different conversations can generate simultaneously.
+const liveGenerations = reactive(
+  new Map<string, LiveGeneration[]>(),
+)
+
+let messageLoadVersion = 0
+
+
+// --------------------------------------------------
+// Generation helpers
+// --------------------------------------------------
+
+function getGenerations(conversationId: string) {
+  return liveGenerations.get(conversationId) ?? []
+}
+
+function getActiveGeneration(
+  conversationId: string | null,
+) {
+  if (!conversationId) return undefined
+
+  return getGenerations(conversationId).find(
+    (generation) => generation.status === 'generating',
+  )
+}
+
+function addGeneration(
+  conversationId: string,
+  generation: LiveGeneration,
+) {
+  liveGenerations.set(conversationId, [
+    ...getGenerations(conversationId),
+    generation,
+  ])
+}
+
+// Remove by message ID rather than object identity.
+// Vue reactive Maps can return proxied objects.
+function removeGeneration(
+  conversationId: string,
+  generation: LiveGeneration,
+) {
+  const remaining = getGenerations(conversationId).filter(
+    (item) =>
+      item.assistantMessage.id !== generation.assistantMessage.id,
+  )
+
+  if (remaining.length > 0) {
+    liveGenerations.set(conversationId, remaining)
+  } else {
+    liveGenerations.delete(conversationId)
+  }
+}
+
+const activeGeneration = computed(() =>
+  getActiveGeneration(activeConversationId.value),
+)
+
+// Only the selected conversation controls its Send/Stop button.
+const isSending = computed(
+  () => activeGeneration.value !== undefined,
+)
+
+const backgroundGenerationCount = computed(() => {
+  let count = 0
+
+  for (const [conversationId, generations] of liveGenerations) {
+    if (conversationId === activeConversationId.value) continue
+
+    count += generations.filter(
+      (generation) => generation.status === 'generating',
+    ).length
+  }
+
+  return count
+})
+
+const isGeneratingInBackground = computed(
+  () => backgroundGenerationCount.value > 0,
+)
+
+function isMessageGenerating(message: ConversationMessage) {
+  if (!activeConversationId.value) return false
+
+  return getGenerations(activeConversationId.value).some(
+    (generation) =>
+      generation.assistantMessage.id === message.id &&
+      generation.status === 'generating',
+  )
+}
+
+
+// --------------------------------------------------
+// Provider state
+// --------------------------------------------------
 
 const activeProvider = computed(() =>
   providers.value.find((item) => item.id === activeId.value),
@@ -86,10 +195,16 @@ const activeConversation = computed(() =>
   ),
 )
 
-
-// --------------------------------------------------
-// Provider loading
-// --------------------------------------------------
+function changeProvider() {
+  if (activeId.value) {
+    localStorage.setItem(
+      'promptlab-active-provider',
+      activeId.value,
+    )
+  } else {
+    localStorage.removeItem('promptlab-active-provider')
+  }
+}
 
 async function loadProviders() {
   isLoadingProviders.value = true
@@ -106,12 +221,7 @@ async function loadProviders() {
       activeId.value = providers.value[0]?.id ?? ''
     }
 
-    if (activeId.value) {
-      localStorage.setItem(
-        'promptlab-active-provider',
-        activeId.value,
-      )
-    }
+    changeProvider()
   } catch (error) {
     errorMessage.value =
       error instanceof Error
@@ -122,22 +232,9 @@ async function loadProviders() {
   }
 }
 
-function changeProvider() {
-  if (isSending.value) return
-
-  if (activeId.value) {
-    localStorage.setItem(
-      'promptlab-active-provider',
-      activeId.value,
-    )
-  } else {
-    localStorage.removeItem('promptlab-active-provider')
-  }
-}
-
 
 // --------------------------------------------------
-// Conversation loading
+// Conversation state
 // --------------------------------------------------
 
 async function loadConversations() {
@@ -146,7 +243,6 @@ async function loadConversations() {
   try {
     conversations.value = await getConversations()
 
-    // Restore the most recent conversation if available.
     if (
       !activeConversationId.value &&
       conversations.value.length > 0
@@ -164,10 +260,7 @@ async function loadConversations() {
 }
 
 async function createNewConversation() {
-  if (isSending.value) return
-
   errorMessage.value = ''
-  messages.value = []
 
   try {
     const conversation = await createConversation({
@@ -176,7 +269,13 @@ async function createNewConversation() {
 
     conversations.value.unshift(conversation)
 
+    messageLoadVersion++
     activeConversationId.value = conversation.id
+    messages.value = []
+    prompt.value = ''
+    isRenaming.value = false
+
+    await scrollToBottom(true)
   } catch (error) {
     errorMessage.value =
       error instanceof Error
@@ -185,32 +284,106 @@ async function createNewConversation() {
   }
 }
 
-async function openConversation(id: string) {
-  if (isSending.value) return
 
+// Preserve local partial responses when switching conversations.
+// This is useful when the backend is still saving a stopped stream.
+function mergeLiveMessages(
+  conversationId: string,
+  persisted: ConversationMessage[],
+): ConversationMessage[] {
+  const result = [...persisted]
+
+  const generations = [...getGenerations(conversationId)].sort(
+    (a, b) => a.startedAt - b.startedAt,
+  )
+
+  for (const generation of generations) {
+    const userAlreadySaved = result.some(
+      (message) =>
+        message.role === 'user' &&
+        message.content === generation.userMessage.content &&
+        Math.abs(
+          new Date(message.created_at).getTime() -
+          new Date(generation.userMessage.created_at).getTime(),
+        ) < 5 * 60 * 1000,
+    )
+
+    if (!userAlreadySaved) {
+      result.push(generation.userMessage)
+    }
+
+    const assistantAlreadySaved = result.some(
+      (message) =>
+        message.role === 'assistant' &&
+        message.content === generation.assistantMessage.content &&
+        message.content.length > 0,
+    )
+
+    if (
+      !assistantAlreadySaved &&
+      (
+        generation.assistantMessage.content ||
+        generation.status === 'generating' ||
+        generation.status === 'stopped' ||
+        generation.status === 'error'
+      )
+    ) {
+      result.push(generation.assistantMessage)
+    }
+  }
+
+  return result
+}
+
+async function openConversation(id: string) {
   if (activeConversationId.value === id) return
 
   activeConversationId.value = id
   messages.value = []
+  prompt.value = ''
   errorMessage.value = ''
+  isRenaming.value = false
+
+  const requestVersion = ++messageLoadVersion
+
   isLoadingMessages.value = true
 
   try {
-    messages.value = await getMessages(id)
+    const persisted = await getMessages(id)
 
-    await scrollToBottom()
+    if (
+      requestVersion !== messageLoadVersion ||
+      activeConversationId.value !== id
+    ) {
+      return
+    }
+
+    messages.value = mergeLiveMessages(id, persisted)
+
+    await scrollToBottom(true)
   } catch (error) {
-    errorMessage.value =
-      error instanceof Error
-        ? error.message
-        : 'Could not load conversation messages.'
+    if (
+      requestVersion === messageLoadVersion &&
+      activeConversationId.value === id
+    ) {
+      errorMessage.value =
+        error instanceof Error
+          ? error.message
+          : 'Could not load conversation messages.'
+    }
   } finally {
-    isLoadingMessages.value = false
+    if (requestVersion === messageLoadVersion) {
+      isLoadingMessages.value = false
+    }
   }
 }
 
 async function removeConversation(id: string) {
-  if (isSending.value) return
+  if (getActiveGeneration(id)) {
+    errorMessage.value =
+      'Stop this conversation’s generation before deleting it.'
+    return
+  }
 
   const confirmed = window.confirm(
     'Are you sure you want to delete this conversation?',
@@ -225,7 +398,10 @@ async function removeConversation(id: string) {
       (item) => item.id !== id,
     )
 
+    liveGenerations.delete(id)
+
     if (activeConversationId.value === id) {
+      messageLoadVersion++
       activeConversationId.value = null
       messages.value = []
 
@@ -243,11 +419,11 @@ async function removeConversation(id: string) {
 
 
 // --------------------------------------------------
-// Rename conversation
+// Rename
 // --------------------------------------------------
 
 function startRename() {
-  if (!activeConversation.value || isSending.value) return
+  if (!activeConversation.value) return
 
   renameValue.value = activeConversation.value.title
   isRenaming.value = true
@@ -280,7 +456,7 @@ async function saveRename() {
 
 
 // --------------------------------------------------
-// Sending messages
+// Message generation
 // --------------------------------------------------
 
 async function sendMessage() {
@@ -290,23 +466,21 @@ async function sendMessage() {
   if (
     !content ||
     !provider ||
-    isSending.value ||
     isLoadingProviders.value
   ) {
     return
   }
 
-  errorMessage.value = ''
-
-  // Create a conversation when the user sends their first message.
   let conversationId = activeConversationId.value
 
+  // Create a conversation automatically if none is selected.
   if (!conversationId) {
     try {
-      const conversation = await createConversation()
+      const conversation = await createConversation({
+        title: content.slice(0, 60) || 'New conversation',
+      })
 
       conversations.value.unshift(conversation)
-
       activeConversationId.value = conversation.id
       conversationId = conversation.id
     } catch (error) {
@@ -319,8 +493,25 @@ async function sendMessage() {
     }
   }
 
-  // Display the user message immediately.
-  const temporaryUserMessage: ConversationMessage = {
+  if (getActiveGeneration(conversationId)) {
+    return
+  }
+
+  errorMessage.value = ''
+
+  // Capture settings at request start.
+  // Changes made during generation apply to the next request.
+  const settings = {
+    temperature: temperature.value,
+    max_tokens: maxTokens.value,
+    top_p: topP.value ?? undefined,
+    top_k: topK.value ?? undefined,
+    reasoning_effort: reasoningEffort.value || undefined,
+  }
+
+  const createdAt = new Date().toISOString()
+
+  const userMessage: ConversationMessage = {
     id: crypto.randomUUID(),
     role: 'user',
     content,
@@ -340,36 +531,41 @@ async function sendMessage() {
     estimated_cost: null,
     finish_reason: null,
 
-    temperature: temperature.value,
-    max_tokens: maxTokens.value,
-    top_p: null,
-    top_k: null,
-    reasoning_effort: null,
+    temperature: settings.temperature,
+    max_tokens: settings.max_tokens,
+    top_p: settings.top_p ?? null,
+    top_k: settings.top_k ?? null,
+    reasoning_effort: settings.reasoning_effort ?? null,
 
-    created_at: new Date().toISOString(),
+    created_at: createdAt,
   }
 
-  messages.value.push(temporaryUserMessage)
-
-  prompt.value = ''
-
-  // Display an assistant placeholder while streaming.
-  const temporaryAssistantMessage: ConversationMessage = {
-    ...temporaryUserMessage,
+  const assistantMessage: ConversationMessage = {
+    ...userMessage,
     id: crypto.randomUUID(),
     role: 'assistant',
     content: '',
     created_at: new Date().toISOString(),
   }
 
-  messages.value.push(temporaryAssistantMessage)
+  // Make the generation reactive so token updates render immediately.
+  const generation = reactive<LiveGeneration>({
+    controller: new AbortController(),
+    userMessage,
+    assistantMessage,
+    status: 'generating',
+    startedAt: Date.now(),
+  })
 
-  const assistantMessageId = temporaryAssistantMessage.id
+  addGeneration(conversationId, generation)
 
-  const controller = new AbortController()
+  if (activeConversationId.value === conversationId) {
+    messages.value.push(userMessage, assistantMessage)
+  }
 
-  activeController = controller
-  isSending.value = true
+  prompt.value = ''
+
+  await scrollToBottom(true)
 
   try {
     await sendConversationMessage(
@@ -378,63 +574,176 @@ async function sendMessage() {
         connection_id: provider.id,
         model: provider.defaultModel || undefined,
         content,
-        temperature: temperature.value,
-        max_tokens: maxTokens.value,
+        ...settings,
         stream: true,
       },
       (token) => {
-        const assistantMessage = messages.value.find(
-          (item) => item.id === assistantMessageId,
-        )
+        // Check the scroll position before adding the new token.
+        const shouldStickToBottom =
+          activeConversationId.value === conversationId &&
+          isNearBottom()
 
-        if (assistantMessage) {
-          assistantMessage.content += token
+        generation.assistantMessage.content += token
+
+        if (shouldStickToBottom) {
+          void scrollToBottom(true)
         }
-
-        void scrollToBottom()
       },
-      controller.signal,
+      generation.controller.signal,
     )
 
-    // Reload persisted messages to get database IDs and metrics.
-    messages.value = await getMessages(conversationId)
+    // The server has completed the stream.
+    // Fetch persisted messages and generation metrics.
+    const persisted = await getMessages(conversationId)
 
-    // Refresh conversation list to get updated title and timestamp.
+    removeGeneration(conversationId, generation)
+
+    if (activeConversationId.value === conversationId) {
+      messages.value = persisted
+      await scrollToBottom()
+    }
+
     conversations.value = await getConversations()
-
-    await scrollToBottom()
   } catch (error) {
-    if (error instanceof Error && error.name === 'AbortError') {
-      // Reload persisted messages after stopping generation.
+    if (
+      error instanceof Error &&
+      error.name === 'AbortError'
+    ) {
+      generation.status = 'stopped'
+
+      // Keep the local partial response available.
+      // The backend may still be saving its partial assistant message.
       try {
-        messages.value = await getMessages(conversationId)
+        const persisted = await getMessages(conversationId)
+
+        if (activeConversationId.value === conversationId) {
+          messages.value = mergeLiveMessages(
+            conversationId,
+            persisted,
+          )
+        }
       } catch {
-        // Keep the messages currently displayed.
+        // Keep the local partial response.
       }
 
       return
     }
 
-    errorMessage.value =
-      error instanceof Error
-        ? error.message
-        : 'Something went wrong during generation.'
+    generation.status = 'error'
 
-    // The backend saves partial assistant output when possible.
-    try {
-      messages.value = await getMessages(conversationId)
-      conversations.value = await getConversations()
-    } catch {
-      // Preserve the current UI if refreshing fails.
+    if (activeConversationId.value === conversationId) {
+      errorMessage.value =
+        error instanceof Error
+          ? error.message
+          : 'Something went wrong during generation.'
+
+      try {
+        const persisted = await getMessages(conversationId)
+
+        messages.value = mergeLiveMessages(
+          conversationId,
+          persisted,
+        )
+      } catch {
+        // Preserve the current partial response.
+      }
     }
-  } finally {
-    isSending.value = false
-    activeController = null
   }
 }
 
 function stopGeneration() {
-  activeController?.abort()
+  // Abort only the selected conversation's active request.
+  const generation = activeGeneration.value
+
+  if (!generation) return
+
+  generation.controller.abort()
+}
+
+
+// --------------------------------------------------
+// Time and generation metrics
+// --------------------------------------------------
+
+const relativeTimeFormatter = new Intl.RelativeTimeFormat(
+  undefined,
+  { numeric: 'auto' },
+)
+
+function formatRelativeTime(value: string | null | undefined) {
+  if (!value) return ''
+
+  const timestamp = new Date(value).getTime()
+
+  if (!Number.isFinite(timestamp)) return ''
+
+  const seconds = Math.round((timestamp - Date.now()) / 1000)
+  const absolute = Math.abs(seconds)
+
+  if (absolute < 60) {
+    return relativeTimeFormatter.format(seconds, 'second')
+  }
+
+  const minutes = Math.round(seconds / 60)
+
+  if (Math.abs(minutes) < 60) {
+    return relativeTimeFormatter.format(minutes, 'minute')
+  }
+
+  const hours = Math.round(minutes / 60)
+
+  if (Math.abs(hours) < 24) {
+    return relativeTimeFormatter.format(hours, 'hour')
+  }
+
+  const days = Math.round(hours / 24)
+
+  if (Math.abs(days) < 30) {
+    return relativeTimeFormatter.format(days, 'day')
+  }
+
+  const months = Math.round(days / 30)
+
+  if (Math.abs(months) < 12) {
+    return relativeTimeFormatter.format(months, 'month')
+  }
+
+  return relativeTimeFormatter.format(
+    Math.round(days / 365),
+    'year',
+  )
+}
+
+function formatFullDate(value: string | null | undefined) {
+  if (!value) return ''
+
+  const date = new Date(value)
+
+  if (!Number.isFinite(date.getTime())) return ''
+
+  return new Intl.DateTimeFormat(undefined, {
+    dateStyle: 'full',
+    timeStyle: 'medium',
+  }).format(date)
+}
+
+function formatDuration(value: number | null | undefined) {
+  if (value == null || !Number.isFinite(value)) return ''
+
+  if (value < 1000) {
+    return `${Math.round(value)} ms`
+  }
+
+  const seconds = value / 1000
+
+  if (seconds < 60) {
+    return `${seconds.toFixed(2)} s`
+  }
+
+  const minutes = Math.floor(seconds / 60)
+  const remainingSeconds = Math.round(seconds % 60)
+
+  return `${minutes}m ${remainingSeconds}s`
 }
 
 
@@ -442,12 +751,26 @@ function stopGeneration() {
 // Scrolling
 // --------------------------------------------------
 
-async function scrollToBottom() {
+function isNearBottom() {
+  const container = messagesContainer.value
+
+  if (!container) return true
+
+  const distance =
+    container.scrollHeight -
+    container.scrollTop -
+    container.clientHeight
+
+  return distance < 120
+}
+
+async function scrollToBottom(force = false) {
   await nextTick()
 
   const container = messagesContainer.value
 
   if (!container) return
+  if (!force && !isNearBottom()) return
 
   container.scrollTo({
     top: container.scrollHeight,
@@ -466,8 +789,14 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
-  activeController?.abort()
-  activeController = null
+  // Abort all active streams when leaving the Playground.
+  for (const generations of liveGenerations.values()) {
+    for (const generation of generations) {
+      if (generation.status === 'generating') {
+        generation.controller.abort()
+      }
+    }
+  }
 })
 </script>
 
@@ -477,7 +806,6 @@ onUnmounted(() => {
 
     <!-- Conversation sidebar -->
     <aside class="conversation-panel">
-
       <div class="conversation-header">
         <div>
           <h3>Conversations</h3>
@@ -486,8 +814,8 @@ onUnmounted(() => {
 
         <button
           class="icon-button"
+          type="button"
           title="New conversation"
-          :disabled="isSending"
           @click="createNewConversation"
         >
           <Plus :size="18" />
@@ -495,7 +823,6 @@ onUnmounted(() => {
       </div>
 
       <div class="conversation-list">
-
         <div
           v-if="isLoadingConversations"
           class="conversation-loading"
@@ -504,31 +831,36 @@ onUnmounted(() => {
           Loading conversations...
         </div>
 
-        <button
+        <div
           v-for="conversation in conversations"
           :key="conversation.id"
           class="conversation-item"
           :class="{
             active: activeConversationId === conversation.id,
           }"
-          :disabled="isSending"
-          @click="openConversation(conversation.id)"
         >
-          <MessageSquare :size="16" />
+          <button
+            class="conversation-open"
+            type="button"
+            @click="openConversation(conversation.id)"
+          >
+            <MessageSquare :size="16" />
 
-          <span class="conversation-name">
-            {{ conversation.title }}
-          </span>
+            <span class="conversation-name">
+              {{ conversation.title }}
+            </span>
+          </button>
 
           <button
             class="conversation-delete"
+            type="button"
             title="Delete conversation"
-            :disabled="isSending"
-            @click.stop="removeConversation(conversation.id)"
+            :disabled="!!getActiveGeneration(conversation.id)"
+            @click="removeConversation(conversation.id)"
           >
             <Trash2 :size="14" />
           </button>
-        </button>
+        </div>
 
         <div
           v-if="
@@ -541,7 +873,6 @@ onUnmounted(() => {
           <br />
           Start a new chat.
         </div>
-
       </div>
     </aside>
 
@@ -551,13 +882,12 @@ onUnmounted(() => {
 
       <!-- Toolbar -->
       <div class="playground-toolbar">
-
         <div class="toolbar-provider">
           <Server :size="17" />
 
           <select
             v-model="activeId"
-            :disabled="isSending || isLoadingProviders"
+            :disabled="isLoadingProviders"
             @change="changeProvider"
           >
             <option value="" disabled>
@@ -591,7 +921,6 @@ onUnmounted(() => {
 
         <div class="conversation-actions">
           <template v-if="activeConversation">
-
             <template v-if="isRenaming">
               <input
                 v-model="renameValue"
@@ -603,6 +932,7 @@ onUnmounted(() => {
 
               <button
                 class="icon-button"
+                type="button"
                 title="Save title"
                 @click="saveRename"
               >
@@ -611,6 +941,7 @@ onUnmounted(() => {
 
               <button
                 class="icon-button"
+                type="button"
                 title="Cancel"
                 @click="isRenaming = false"
               >
@@ -621,13 +952,12 @@ onUnmounted(() => {
             <button
               v-else
               class="icon-button"
+              type="button"
               title="Rename conversation"
-              :disabled="isSending"
               @click="startRename"
             >
               <Pencil :size="16" />
             </button>
-
           </template>
         </div>
       </div>
@@ -638,7 +968,6 @@ onUnmounted(() => {
         ref="messagesContainer"
         class="chat-messages"
       >
-
         <div
           v-if="isLoadingMessages"
           class="welcome"
@@ -670,14 +999,12 @@ onUnmounted(() => {
           </RouterLink>
         </div>
 
-
         <div
           v-for="message in messages"
           :key="message.id"
           class="message"
           :class="message.role"
         >
-
           <div class="message-avatar">
             <User
               v-if="message.role === 'user'"
@@ -691,52 +1018,92 @@ onUnmounted(() => {
           </div>
 
           <div class="message-body">
+            <div class="message-heading">
+              <span class="message-role">
+                {{ message.role === 'user' ? 'You' : 'Assistant' }}
+              </span>
 
-            <span class="message-role">
-              {{ message.role === 'user' ? 'You' : 'Assistant' }}
-            </span>
+              <time
+                v-if="message.created_at"
+                class="message-time"
+                :datetime="message.created_at"
+                :title="formatFullDate(message.created_at)"
+              >
+                {{ formatRelativeTime(message.created_at) }}
+              </time>
+            </div>
 
             <p v-if="message.content">
               {{ message.content }}
             </p>
 
             <span
-              v-else-if="
-                message.role === 'assistant' && isSending
-              "
+              v-else-if="isMessageGenerating(message)"
               class="generation-indicator"
             >
               Generating...
             </span>
 
+            <span
+              v-else-if="
+                message.role === 'assistant' &&
+                message.finish_reason === null &&
+                !getGenerations(activeConversationId || '').some(
+                  (generation) =>
+                    generation.assistantMessage.id === message.id &&
+                    generation.status !== 'generating'
+                )
+              "
+              class="generation-indicator"
+            >
+              Waiting for response...
+            </span>
+
             <div
               v-if="
                 message.role === 'assistant' &&
-                message.total_tokens !== null &&
-                message.total_tokens !== undefined
+                (
+                  message.total_tokens != null ||
+                  message.tokens_per_second != null ||
+                  message.generation_duration_ms != null ||
+                  message.time_to_first_token_ms != null ||
+                  message.latency_ms != null
+                )
               "
               class="message-metadata"
             >
-              <span>
+              <span v-if="message.total_tokens != null">
                 {{ message.total_tokens }} tokens
               </span>
 
-              <span
-                v-if="message.tokens_per_second !== null"
-              >
+              <span v-if="message.tokens_per_second != null">
                 {{ message.tokens_per_second.toFixed(1) }} tokens/s
               </span>
 
-              <span
-                v-if="message.latency_ms !== null"
-              >
-                {{ message.latency_ms.toFixed(0) }} ms
+              <span v-if="message.generation_duration_ms != null">
+                Generated in {{ formatDuration(message.generation_duration_ms) }}
+              </span>
+
+              <span v-if="message.time_to_first_token_ms != null">
+                First token {{ formatDuration(message.time_to_first_token_ms) }}
+              </span>
+
+              <span v-if="message.latency_ms != null">
+                {{ formatDuration(message.latency_ms) }} latency
               </span>
             </div>
-
           </div>
         </div>
+      </div>
 
+
+      <!-- Background generation notice -->
+      <div
+        v-if="isGeneratingInBackground"
+        class="background-generation-notice"
+      >
+        A response is still generating in another conversation.
+        You can continue browsing while it finishes.
       </div>
 
 
@@ -755,23 +1122,23 @@ onUnmounted(() => {
         class="composer"
         @submit.prevent="sendMessage"
       >
-
         <textarea
           v-model="prompt"
           placeholder="Send a message to your model..."
           rows="3"
-          :disabled="
-            isSending ||
-            !activeProvider ||
-            isLoadingProviders
-          "
+          :disabled="!activeProvider || isLoadingProviders"
           @keydown.enter.exact.prevent="sendMessage"
         />
 
         <div class="composer-bottom">
-
           <span class="composer-hint">
-            Enter to send · Shift + Enter for a new line
+            <template v-if="isSending">
+              Generating in this conversation · You can switch conversations
+            </template>
+
+            <template v-else>
+              Enter to send · Shift + Enter for a new line
+            </template>
           </span>
 
           <button
@@ -797,23 +1164,20 @@ onUnmounted(() => {
             <Send :size="16" />
             Send
           </button>
-
         </div>
       </form>
-
     </section>
 
 
     <!-- Generation settings -->
     <aside class="settings-panel">
-
       <div class="settings-title">
         <Sparkles :size="17" />
         <h3>Generation settings</h3>
       </div>
 
+      <!-- Temperature -->
       <label class="field">
-
         <span>
           Temperature
           <strong>{{ temperature.toFixed(1) }}</strong>
@@ -825,18 +1189,15 @@ onUnmounted(() => {
           min="0"
           max="2"
           step="0.1"
-          :disabled="isSending"
         />
 
         <small>
           Controls randomness in model responses.
         </small>
-
       </label>
 
-
+      <!-- Max tokens -->
       <label class="field">
-
         <span>Max tokens</span>
 
         <input
@@ -844,18 +1205,69 @@ onUnmounted(() => {
           type="number"
           min="1"
           max="16384"
-          :disabled="isSending"
         />
 
         <small>
           Maximum response length.
         </small>
-
       </label>
 
+      <!-- Top P -->
+      <label class="field">
+        <span>
+          Top P
+          <strong>{{ topP?.toFixed(2) ?? 'Default' }}</strong>
+        </span>
 
+        <input
+          v-model.number="topP"
+          type="range"
+          min="0.01"
+          max="1"
+          step="0.01"
+        />
+
+        <small>
+          Controls nucleus sampling. Set to 1 for the full distribution.
+        </small>
+      </label>
+
+      <!-- Top K -->
+      <label class="field">
+        <span>Top K</span>
+
+        <input
+          v-model.number="topK"
+          type="number"
+          min="1"
+          max="1000"
+          placeholder="Provider default"
+        />
+
+        <small>
+          Optional sampling limit. Provider support varies.
+        </small>
+      </label>
+
+      <!-- Reasoning effort -->
+      <label class="field">
+        <span>Reasoning effort</span>
+
+        <select v-model="reasoningEffort">
+          <option value="">Provider default</option>
+          <option value="minimal">Minimal</option>
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+        </select>
+
+        <small>
+          Only supported by compatible providers and models.
+        </small>
+      </label>
+
+      <!-- Provider information -->
       <div class="settings-note">
-
         <span>Current connection</span>
 
         <strong>
@@ -868,10 +1280,250 @@ onUnmounted(() => {
             'Choose a provider to begin.'
           }}
         </small>
-
       </div>
-
     </aside>
-
   </div>
 </template>
+
+
+<style scoped>
+/* --------------------------------------------------
+   Main layout
+-------------------------------------------------- */
+
+.playground-layout {
+  display: grid;
+  grid-template-columns: 250px minmax(0, 1fr) 280px;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.conversation-panel,
+.settings-panel {
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.chat-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+
+/* --------------------------------------------------
+   Conversation sidebar
+-------------------------------------------------- */
+
+.conversation-list {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.conversation-item {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.conversation-open {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+}
+
+.conversation-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conversation-delete {
+  flex: 0 0 auto;
+}
+
+
+/* --------------------------------------------------
+   Chat toolbar
+-------------------------------------------------- */
+
+.playground-toolbar {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+
+/* --------------------------------------------------
+   Chat messages and scrolling
+-------------------------------------------------- */
+
+.chat-messages {
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #55545f transparent;
+  padding-right: 8px;
+}
+
+/* Chromium scrollbar */
+.chat-messages::-webkit-scrollbar {
+  width: 8px;
+}
+
+.chat-messages::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.chat-messages::-webkit-scrollbar-thumb {
+  background: #55545f;
+  border-radius: 8px;
+}
+
+.chat-messages::-webkit-scrollbar-thumb:hover {
+  background: #777582;
+}
+
+
+/* --------------------------------------------------
+   Messages
+-------------------------------------------------- */
+
+.message {
+  min-width: 0;
+}
+
+.message-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.message-body p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.message-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+  margin-bottom: 6px;
+}
+
+.message-time {
+  color: var(--text-muted, #85838f);
+  font-size: 11px;
+  cursor: help;
+}
+
+.message-metadata {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-top: 10px;
+  color: var(--text-muted, #85838f);
+  font-size: 11px;
+}
+
+.message-metadata span {
+  white-space: nowrap;
+}
+
+.generation-indicator {
+  display: inline-flex;
+  align-items: center;
+  opacity: 0.7;
+}
+
+
+/* --------------------------------------------------
+   Background generation notice
+-------------------------------------------------- */
+
+.background-generation-notice {
+  flex: 0 0 auto;
+  padding: 8px 14px;
+  color: var(--text-muted, #85838f);
+  font-size: 12px;
+}
+
+
+/* --------------------------------------------------
+   Composer
+-------------------------------------------------- */
+
+.composer {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.composer textarea {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
+.composer-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.composer-hint {
+  min-width: 0;
+}
+
+.send-button {
+  flex: 0 0 auto;
+}
+
+
+/* --------------------------------------------------
+   Generation settings
+-------------------------------------------------- */
+
+.settings-panel {
+  scrollbar-width: thin;
+  scrollbar-color: #55545f transparent;
+}
+
+
+/* --------------------------------------------------
+   Responsive layout
+-------------------------------------------------- */
+
+@media (max-width: 1100px) {
+  .playground-layout {
+    grid-template-columns: 220px minmax(0, 1fr);
+  }
+
+  .settings-panel {
+    display: none;
+  }
+}
+
+@media (max-width: 700px) {
+  .playground-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .conversation-panel {
+    display: none;
+  }
+}
+</style>
